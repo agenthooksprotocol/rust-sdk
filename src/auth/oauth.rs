@@ -63,11 +63,12 @@ impl fmt::Display for AuthError {
             }
             Self::InvalidToken(msg) => write!(f, "invalid bearer token: {msg}"),
             Self::TokenExpired => write!(f, "bearer token expired"),
-            Self::InvalidResource { expected, actual } => write!(
-                f,
-                "token resource mismatch: expected {expected}, got {:?}",
-                actual
-            ),
+            Self::InvalidResource { expected, actual } => {
+                write!(
+                    f,
+                    "token resource mismatch: expected {expected}, got {actual:?}"
+                )
+            }
             Self::CredentialStore(msg) => write!(f, "credential store error: {msg}"),
             Self::Http(msg) => write!(f, "OAuth HTTP error: {msg}"),
             Self::Configuration(msg) => write!(f, "OAuth configuration error: {msg}"),
