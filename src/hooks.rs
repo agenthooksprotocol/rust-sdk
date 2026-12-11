@@ -398,11 +398,7 @@ impl Discovery {
             wakers: Arc::default(),
         });
         drop(task);
-        #[cfg(any(
-            feature = "managed-oauth",
-            feature = "reqwest",
-            feature = "tokio-process"
-        ))]
+        #[cfg(any(feature = "oauth", feature = "reqwest", feature = "tokio-process"))]
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let this = Arc::clone(self);
             drop(runtime.spawn(poll_fn(move |cx| this.poll(Some(cx.waker())))));

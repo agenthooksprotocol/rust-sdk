@@ -99,6 +99,7 @@ fn library(deps: &Path, name: &str) -> PathBuf {
             [
                 ("default", cfg!(feature = "default")),
                 ("typed-form", cfg!(feature = "typed-form")),
+                ("oauth", cfg!(feature = "oauth")),
                 ("reqwest", cfg!(feature = "reqwest")),
                 ("axum", cfg!(feature = "axum")),
                 ("tokio-process", cfg!(feature = "tokio-process")),

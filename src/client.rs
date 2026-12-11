@@ -21,15 +21,9 @@ pub struct HookError {
     accepted_settlement: Option<Value>,
     auth_code: Option<crate::auth::AuthErrorCode>,
     required_scopes: Option<Box<[String]>>,
-    /// The scopes were attached by the SDK's own scope decision. Managed OAuth
-    /// strips the scopes of every other error (opt-in).
+    /// The scopes were attached by the SDK's own scope decision.
     scoped: bool,
-    /// A host destination policy (`OAuthNetwork::check`) refused the request.
-    refused_destination: bool,
-    /// From `ManagedOAuth::complete`: the callback's pending login no longer exists.
-    login_ended: Option<bool>,
     unsent: bool,
-    transient: bool,
     /// A well-formed backend JSON-RPC error with code -32601 (method not found).
     method_not_found: bool,
 }
@@ -43,10 +37,7 @@ impl HookError {
             auth_code: None,
             required_scopes: None,
             scoped: false,
-            refused_destination: false,
-            login_ended: None,
             unsent: false,
-            transient: false,
             method_not_found: false,
         }
     }
@@ -71,16 +62,6 @@ impl HookError {
     }
     pub fn is_request_not_sent(&self) -> bool {
         self.unsent
-    }
-    /// A transport failure or 5xx: retrying may succeed without any repair.
-    #[cfg(feature = "managed-oauth")]
-    pub(crate) fn transient_if(mut self, transient: bool) -> Self {
-        self.transient = transient;
-        self
-    }
-    #[cfg(feature = "managed-oauth")]
-    pub(crate) fn is_transient(&self) -> bool {
-        self.transient
     }
     pub(crate) fn is_method_not_found(&self) -> bool {
         self.method_not_found
@@ -112,36 +93,6 @@ impl HookError {
             && !scopes.is_empty())
         .then(|| scopes.into_boxed_slice());
         self
-    }
-    /// Present only on errors returned by `ManagedOAuth::complete`: whether
-    /// the pending login named by the callback's `state` no longer exists after
-    /// the call (consumed, expired or unknown). `Some(false)` while it is still
-    /// pending, for example after an invalid callback or a host policy failure
-    /// before the claim. `None` for errors from every other operation.
-    pub fn login_ended(&self) -> Option<bool> {
-        self.login_ended
-    }
-    #[cfg(feature = "managed-oauth")]
-    pub(crate) fn with_login_ended(mut self, ended: bool) -> Self {
-        self.login_ended = Some(ended);
-        self
-    }
-    /// An `access_denied` or `interaction_required` outcome of the SDK's own
-    /// scope decision, carrying the operation's required set.
-    #[cfg(feature = "managed-oauth")]
-    pub(crate) fn scoped(code: crate::auth::AuthErrorCode, scopes: &[String]) -> Self {
-        let mut error = Self::authentication(code).with_required_scopes(scopes);
-        error.scoped = true;
-        error
-    }
-    #[cfg(feature = "managed-oauth")]
-    pub(crate) fn refused_destination(mut self) -> Self {
-        self.refused_destination = true;
-        self
-    }
-    #[cfg(feature = "managed-oauth")]
-    pub(crate) fn is_refused_destination(&self) -> bool {
-        self.refused_destination
     }
     pub(crate) fn is_scoped(&self) -> bool {
         self.scoped

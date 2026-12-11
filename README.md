@@ -52,15 +52,16 @@ configured scopes (`preset_scopes()`: requested, never required; when present
 they must equal the client's requested scopes). Target parsing is not network trust approval. Destinations
 retain their full path/query; hosts must additionally isolate credential namespaces.
 
-Enable the optional `managed-oauth` feature for `auth::managed::ManagedOAuth`:
-library-backed PKCE and client credentials, host-controlled prepare/complete login,
-expiry and coordinated refresh. Supply a mandatory issuer/client-bound endpoint
-policy, connection-time DNS/TLS/redirect-safe network adapter, and exclusive/CAS
-credential store. It creates no browser, listener, worker, HTTP client, or store.
-Native operations run within an existing Tokio runtime and propagate deadlines
-and cancellation. The default crate remains OAuth-free; low-level providers work
-unchanged. See the [host integration guide](docs/managed-oauth.md) and
-[compilable example](examples/managed_oauth.rs).
+Enable the optional `oauth` feature for MCP-aligned OAuth 2.1 client support
+(`auth::AuthorizationManager`, `auth::AuthorizedClient`, `auth::CredentialStore`,
+`auth::InMemoryCredentialStore`): RFC 9728 Protected Resource Metadata discovery,
+RFC 8414 / OIDC Discovery, pre-registered / CIMD / RFC 7591 DCR client registration,
+PKCE S256 authorization code flow with RFC 8707 `resource` indicators, token refresh,
+and `client_credentials` grants. Server-side OAuth helpers (`server::TokenInfo`,
+`server::TokenVerifier`, `server::RequireBearerToken`, `server::format_www_authenticate`,
+and Axum `server::protected_resource_metadata_handler` / `server::bearer_auth_middleware`
+under the `axum` feature) mirror MCP's OAuth 2.1 server model. The default crate remains
+OAuth-free; low-level providers work unchanged.
 
 For a binding-free endpoint, optionally configure `.unbound(host_discovery)`.
 That provider may initially return `None` for anonymous delivery, then receive the
