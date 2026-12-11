@@ -51,8 +51,8 @@ pub trait AuthProvider: Send + Sync {
         challenge: AuthChallenge,
     ) -> LocalFuture<'_, Result<(), HookError>>;
     /// A process-local count of successful explicit host preparations for
-    /// `context`'s backend, purpose and destination, such as a `ManagedOAuth`
-    /// `prepare` that returned a credential or a completed login. `Hooks`
+    /// `context`'s backend, purpose and destination, such as an
+    /// `AuthorizationManager` token exchange or client credentials grant. `Hooks`
     /// re-attempts server-driven configuration for a backend skipped as
     /// unavailable once this count grows. It must be cheap and must not block
     /// or perform I/O; the context's deadline and binding are ignored. Wrapping

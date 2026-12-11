@@ -12,12 +12,22 @@ use crate::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-#[cfg(any(feature = "reqwest", feature = "managed-oauth", test))]
+#[cfg(any(feature = "reqwest", feature = "oauth", test))]
 pub(crate) mod challenge;
 
-/// Optional host-driven PKCE and client-credentials OAuth implementation.
-#[cfg(feature = "managed-oauth")]
-pub mod managed;
+/// MCP-aligned OAuth 2.1 client types and `AuthorizationManager`.
+pub mod oauth;
+pub use oauth::{
+    AuthError, AuthorizationMetadata, AuthorizationUrl, ClientMetadata, ClientRegistrationResponse,
+    CredentialStore, InMemoryCredentialStore, ProtectedResourceMetadata, StoredCredentials,
+    validate_redirect_uri,
+};
+#[cfg(feature = "oauth")]
+pub use oauth::{AuthorizationManager, AuthorizedClient};
+
+/// Re-export of server-side OAuth 2.1 helpers (`TokenInfo`, `TokenVerifier`,
+/// `RequireBearerToken`, `format_www_authenticate`, and Axum middleware/handlers).
+pub use crate::server::auth as server;
 
 /// Safe, stable authentication classifications, independent of protocol diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,32 +465,22 @@ mod tests {
 
     #[test]
     fn canonical_recovery_guidance() {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("auth/managed/tests/sdk-auth-lifecycle.json"))
-                .unwrap();
-        let codes = [
-            AuthErrorCode::InvalidConfiguration,
-            AuthErrorCode::UnsupportedBinding,
-            AuthErrorCode::CredentialUnavailable,
-            AuthErrorCode::InteractionRequired,
-            AuthErrorCode::AccessDenied,
-            AuthErrorCode::RefreshRejected,
-            AuthErrorCode::DiscoveryFailed,
-            AuthErrorCode::UntrustedDestination,
-            AuthErrorCode::ProviderFailed,
+        let expected = [
+            (AuthErrorCode::InvalidConfiguration, AuthRecovery::Configure),
+            (AuthErrorCode::UnsupportedBinding, AuthRecovery::Configure),
+            (
+                AuthErrorCode::CredentialUnavailable,
+                AuthRecovery::Configure,
+            ),
+            (AuthErrorCode::InteractionRequired, AuthRecovery::Login),
+            (AuthErrorCode::AccessDenied, AuthRecovery::None),
+            (AuthErrorCode::RefreshRejected, AuthRecovery::Login),
+            (AuthErrorCode::DiscoveryFailed, AuthRecovery::Retry),
+            (AuthErrorCode::UntrustedDestination, AuthRecovery::Configure),
+            (AuthErrorCode::ProviderFailed, AuthRecovery::Retry),
         ];
-        assert_eq!(vectors["recovery"].as_array().unwrap().len(), codes.len());
-        for vector in vectors["recovery"].as_array().unwrap() {
-            let code = codes
-                .iter()
-                .find(|code| code.as_str() == vector["code"])
-                .unwrap();
-            assert_eq!(
-                code.recovery().as_str(),
-                vector["recovery"],
-                "{}",
-                code.as_str()
-            );
+        for (code, recovery) in expected {
+            assert_eq!(code.recovery(), recovery, "{}", code.as_str());
         }
     }
 }

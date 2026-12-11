@@ -5,6 +5,15 @@ use crate::{
     transport::{Request, Response},
 };
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+pub mod auth;
+pub use auth::{
+    BearerAuthRejection, RequireBearerToken, TokenInfo, TokenVerifier, format_www_authenticate,
+};
+#[cfg(feature = "axum")]
+pub use auth::{
+    bearer_auth_middleware, protected_resource_metadata_handler,
+    protected_resource_metadata_response,
+};
 mod configuration;
 pub use configuration::{
     ConfigurationContext, ConfigurationFunc, ConfigurationReply, ConfigurationSource,

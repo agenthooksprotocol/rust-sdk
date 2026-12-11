@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = ["crates-io"]
 # Tests and their fixtures are not part of the published crate.
-exclude = ["src/auth/managed/tests/", "tests/"]
+exclude = ["tests/"]
 description = "Official non-normative Rust SDK for the Agent Hooks Protocol"
 license = "Apache-2.0"
 repository = "https://github.com/agenthooksprotocol/rust-sdk"
@@ -14,8 +14,8 @@ repository = "https://github.com/agenthooksprotocol/rust-sdk"
 default = []
 # Single-declaration typed MCP elicitation forms.
 typed-form = ["dep:schemars"]
-# Host-driven OAuth; no bundled HTTP client, browser, listener or store.
-managed-oauth = ["dep:oauth2", "dep:httpdate", "dep:tokio", "tokio/time", "tokio/rt", "tokio/sync"]
+# MCP-aligned OAuth 2.1 client and server helpers (RFC 9728, RFC 8414, RFC 7591, RFC 8707, PKCE S256).
+oauth = ["dep:oauth2", "reqwest", "dep:tokio", "tokio/time", "tokio/rt", "tokio/sync"]
 reqwest = ["dep:reqwest", "dep:tokio", "tokio/time", "tokio/rt"]
 axum = ["dep:axum"]
 tokio-process = ["dep:tokio", "tokio/process", "tokio/time", "tokio/io-util", "tokio/sync", "tokio/rt"]
@@ -26,7 +26,6 @@ interop = ["reqwest", "reqwest/blocking", "reqwest/form", "dep:tiny_http", "dep:
 http = "1"
 oauth2 = { version = "5", optional = true, default-features = false, features = ["timing-resistant-secret-traits"] }
 tokio = { version = "1", default-features = false, optional = true }
-httpdate = { version = "1.0.3", optional = true }
 sha2 = "0.11"
 time = { version = "0.3", features = ["formatting"] }
 url = "2"
@@ -102,7 +101,3 @@ required-features = ["reqwest", "tokio-process"]
 [[example]]
 name = "form_answers"
 required-features = ["typed-form"]
-
-[[example]]
-name = "managed_oauth"
-required-features = ["managed-oauth"]
