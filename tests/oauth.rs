@@ -4,8 +4,10 @@ use agenthooksprotocol::{
     adapters::registered::{AuthChallenge, AuthContext, AuthProvider, AuthPurpose},
     auth::{
         AuthError, AuthErrorCode, AuthorizationManager, AuthorizationMetadata, AuthorizedClient,
-        ClientMetadata, CredentialStore, InMemoryCredentialStore, ProtectedResourceMetadata,
-        StoredCredentials, validate_redirect_uri,
+        CLIENT_ASSERTION_TYPE_JWT_BEARER, ClientCredentialsConfig, ClientMetadata, CredentialStore,
+        GRANT_TYPE_JWT_BEARER, GRANT_TYPE_TOKEN_EXCHANGE, InMemoryCredentialStore, JwtBearerConfig,
+        JwtSigningAlgorithm, ProtectedResourceMetadata, StoredCredentials, TOKEN_TYPE_ID_JAG,
+        TOKEN_TYPE_ID_TOKEN, TokenExchangeRequest, validate_redirect_uri,
     },
     client::LocalFuture,
     server::{
@@ -38,6 +40,7 @@ struct MockAsState {
     token_calls: AtomicUsize,
     dcr_calls: AtomicUsize,
     last_token_form: Mutex<HashMap<String, String>>,
+    last_token_auth_header: Mutex<Option<String>>,
     expected_code_challenge: Mutex<Option<String>>,
     oidc_only: bool,
     cimd_supported: bool,
@@ -143,13 +146,19 @@ async fn spawn_mock_as(
         .route(
             "/token",
             post(
-                |State(st): State<Arc<MockAsState>>, body: String| async move {
+                |State(st): State<Arc<MockAsState>>,
+                 headers: axum::http::HeaderMap,
+                 body: String| async move {
                     let call_num = st.token_calls.fetch_add(1, Ordering::SeqCst) + 1;
                     let params: HashMap<String, String> =
                         url::form_urlencoded::parse(body.as_bytes())
                             .into_owned()
                             .collect();
                     *st.last_token_form.lock().unwrap() = params.clone();
+                    *st.last_token_auth_header.lock().unwrap() = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
 
                     match params.get("grant_type").map(String::as_str) {
                         Some("authorization_code") => {
@@ -197,6 +206,33 @@ async fn spawn_mock_as(
                                 "scope": params.get("scope").cloned().unwrap_or_default(),
                             })),
                         ),
+                        Some(GRANT_TYPE_JWT_BEARER) => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "access_token": format!("jwt-bearer-tok-{call_num}"),
+                                "token_type": "Bearer",
+                                "expires_in": 900,
+                                "scope": params.get("scope").cloned().unwrap_or_default(),
+                            })),
+                        ),
+                        Some(GRANT_TYPE_TOKEN_EXCHANGE) => {
+                            let issued_type = params
+                                .get("requested_token_type")
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    "urn:ietf:params:oauth:token-type:access_token".into()
+                                });
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "access_token": format!("exchanged-tok-{call_num}"),
+                                    "issued_token_type": issued_type,
+                                    "token_type": "N_A",
+                                    "expires_in": 300,
+                                    "scope": params.get("scope").cloned().unwrap_or_default(),
+                                })),
+                            )
+                        }
                         _ => (
                             StatusCode::BAD_REQUEST,
                             Json(json!({"error": "unsupported_grant_type"})),
@@ -239,7 +275,8 @@ async fn prm_discovery_path_specific_fallback_and_explicit_url() {
         );
     let (base, handle) = spawn_router(app).await;
 
-    let manager = AuthorizationManager::new(format!("{base}/api/v1")).unwrap();
+    let manager =
+        AuthorizationManager::new_allowing_private_addresses(format!("{base}/api/v1")).unwrap();
     let discovered = manager
         .discover_protected_resource_metadata(None)
         .await
@@ -259,7 +296,8 @@ async fn prm_discovery_path_specific_fallback_and_explicit_url() {
 async fn as_discovery_rfc8414_oidc_fallback_and_s256_enforcement() {
     // 1. OIDC fallback when RFC 8414 returns 404.
     let (as_url, _st, h1) = spawn_mock_as(true, false, false).await;
-    let manager = AuthorizationManager::new("https://hooks.example/mcp").unwrap();
+    let manager =
+        AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp").unwrap();
     let meta: AuthorizationMetadata = manager.discover_metadata(Some(&as_url)).await.unwrap();
     assert_eq!(meta.issuer, as_url);
     assert_eq!(meta.token_endpoint, format!("{as_url}/token"));
@@ -278,7 +316,8 @@ async fn as_discovery_rfc8414_oidc_fallback_and_s256_enforcement() {
 #[tokio::test]
 async fn client_registration_preregistered_cimd_and_dcr() {
     let (as_url, as_state, handle) = spawn_mock_as(false, true, false).await;
-    let manager = AuthorizationManager::new("https://hooks.example/mcp").unwrap();
+    let manager =
+        AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp").unwrap();
     manager.discover_metadata(Some(&as_url)).await.unwrap();
 
     // 1. Pre-registered client (does not call DCR).
@@ -326,7 +365,7 @@ async fn client_registration_preregistered_cimd_and_dcr() {
 async fn pkce_s256_authorization_exchange_refresh_and_credential_store() {
     let (as_url, as_state, handle) = spawn_mock_as(false, false, false).await;
     let store = Arc::new(InMemoryCredentialStore::new());
-    let manager = AuthorizationManager::new("https://hooks.example/mcp")
+    let manager = AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp")
         .unwrap()
         .with_credential_store(store.clone());
 
@@ -442,7 +481,7 @@ async fn pkce_s256_authorization_exchange_refresh_and_credential_store() {
 #[tokio::test]
 async fn client_credentials_and_insufficient_scope_challenge() {
     let (as_url, as_state, handle) = spawn_mock_as(false, false, false).await;
-    let manager = AuthorizationManager::new("https://hooks.example/mcp")
+    let manager = AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp")
         .unwrap()
         .with_client_credentials("svc-client", Some("svc-secret".into()));
     manager.discover_metadata(Some(&as_url)).await.unwrap();
@@ -712,7 +751,7 @@ async fn authorized_client_refreshes_on_401_and_respects_explicit_authorization(
     ));
 
     let manager = Arc::new(
-        AuthorizationManager::new(format!("{resource_base}/hooks"))
+        AuthorizationManager::new_allowing_private_addresses(format!("{resource_base}/hooks"))
             .unwrap()
             .with_credential_store(store),
     );
@@ -748,4 +787,432 @@ async fn authorized_client_refreshes_on_401_and_respects_explicit_authorization(
 
     as_handle.abort();
     res_handle.abort();
+}
+
+// Test-only RSA-2048 and EC P-256 keypairs for RFC 7523 private_key_jwt verification.
+const TEST_RSA_PRIVATE_PEM: &[u8] = b"\
+-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7P2CI2nekHe77
+8uhe9chyb+tA9hjG6VaxfrDdIN7kxdi4WxAVNypdM+Mgylpg8Oq++7FgZOBaOqDp
+uFLVQkQEIc7MI7R0Gzvd2Qy91fTDIT0azc1Fah3VSx9Z9fD2VGNZ+1gG3uPTNzBO
+a1PXJutWD84Y00nlZn2yBwuaXkQ4IrdEWsdDNo0TBnfP9wbJj6ej8GjX/GkmdbzH
+IJEdc3jhHbkOTE/OwLOR/Eh8w/fW+JmbJDU2Ed2Yrf3Sk8OkpCKRv43efPBmqdA3
+eTuBCHAdgjR7Kp55hQw4B5USvOVZ3ZdrOnNSEEYsKHF8zBKJBuR50DMjiCGwhrrS
+4dVCS5JhAgMBAAECggEAAy6QMQ3Sq1BIPQcjWbxq0T8DoWaihHwh7qw3dy/Vec++
+32B0xSzbJHBQSMCyM87Zk7CVPWJuyY8Q0vKV6G0oLhB2V35if6KYLCyXDIFz7P5F
+7+GqvlDk/DiQP31wFc+DTLElDXYrgEMCKCL8xBLePD0n2cDQEvzgipjst+J9iEf5
+9a7RIH15JRNPpnOnwX1Mg1itx/fIt/iTYPGAJ1qgHB6mME8fj7dUdYbFXq4o7EDY
+9hp2+M4Ln+kjAdR+v4YHuedNRxZbrB4QG73unmrettbky4LEkl2HDRTEkdEcVwDT
+32Xsx54KJb1MyS5212WkkaWfFnUUgeGY2fJsec180QKBgQDlR9wBxpTh1E/2J6pg
+ew/+NMaSZsFNqByofRR9nXwQoh6o4lFvjv4C44gUZntf8VO3QqvV0dn70s67948j
+imzjS2/wg7zuzykNRNFeI2k1ovgyTPhHeCutXllvIPTkE7+B0wHf21JS9f7SlJdn
+kh0any6xCZ8zoOIxaf3Gz7i03QKBgQDREYqdfsrSu7wWIdTDKRf9Q/rqI6JkRAvW
+t7k5O3Bduwdrvy3cTTHUukcYjU/Pge7G2VR+0mY3mgWC6q/mXLMXI5gPIMDARpKQ
+HVNrROnUZ+7aUdm+aq8X6PhS3WVuSIfuKHk0odiXsmuMtpKachbtfnxA4FOsyVrP
+Pf6zcW7JVQKBgEFfcc1Xz49sN7hZquyDahXy+kM35Rm9Ox6XO0ZtprgfYVqJ3OpP
+/QDZ2yzl43uBlXsFGXWHtf1lJ+jUNw3NJCrSkYIkLbRxgKT14DRVKGRQqS++XnQS
+QXHXGuzimrCFKO9dOIWZRSm+Vf+4ukqfkIjMpkV4Ftpjntqz+9W52FJJAoGBALnY
+PwDrob4cFgESh8AIOoPvNw+FJ6i7eE6hOKxwct1PETStWEX59O7lu6dOjoCmPqxS
+qrKlsyl/56BNoJlFFAngoR3pfo4s7cHf37R+KOGglglKMyX6TbUSahO3LKARJ4wE
+PGIV8KRAfSwzazSRcGIjSq6c+qSgxPFuaYf3sISVAoGANeHVIvpZdMe8nyTuYZh5
+QJnr6jOWE/1rdqup1T5GlBrEy+kIjorRuW2uVFEcW4HAoDnHsbXtmKyMogB7mY09
+/HcjKIiwvZCeZ0xYpRDgrLmG6iETnSh2MkwQhv/dCsxZZXrZKXXft2ghNkMdBnLx
+27Z9L0cYhY5SYciSCJU+nws=
+-----END PRIVATE KEY-----
+";
+
+const TEST_RSA_PUBLIC_PEM: &[u8] = b"\
+-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuz9giNp3pB3u+/LoXvXI
+cm/rQPYYxulWsX6w3SDe5MXYuFsQFTcqXTPjIMpaYPDqvvuxYGTgWjqg6bhS1UJE
+BCHOzCO0dBs73dkMvdX0wyE9Gs3NRWod1UsfWfXw9lRjWftYBt7j0zcwTmtT1ybr
+Vg/OGNNJ5WZ9sgcLml5EOCK3RFrHQzaNEwZ3z/cGyY+no/Bo1/xpJnW8xyCRHXN4
+4R25DkxPzsCzkfxIfMP31viZmyQ1NhHdmK390pPDpKQikb+N3nzwZqnQN3k7gQhw
+HYI0eyqeeYUMOAeVErzlWd2XazpzUhBGLChxfMwSiQbkedAzI4ghsIa60uHVQkuS
+YQIDAQAB
+-----END PUBLIC KEY-----
+";
+
+const TEST_EC_PRIVATE_PEM: &[u8] = b"\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgs9FSY+IbYbZO7l+i
+c1uxjOuOeDaL5/+e+dDxZ4/aqt+hRANCAARaZr2JdZ43BG1bfiHMhvYMqOlOMZPu
+Q+1Vic3C1JCcjvZt5aQq8wQOvv32Y0csaXgZVF8A0KmVbPkS1JyIDYLS
+-----END PRIVATE KEY-----
+";
+
+const TEST_EC_PUBLIC_PEM: &[u8] = b"\
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWma9iXWeNwRtW34hzIb2DKjpTjGT
+7kPtVYnNwtSQnI72beWkKvMEDr799mNHLGl4GVRfANCplWz5EtSciA2C0g==
+-----END PUBLIC KEY-----
+";
+
+#[tokio::test]
+async fn private_key_jwt_rs256_and_es256_signature_verification() {
+    let (as_url, as_state, handle) = spawn_mock_as(false, false, false).await;
+
+    // 1. RS256 with default token_endpoint audience and kid.
+    let rs256_cfg = ClientCredentialsConfig::PrivateKeyJwt {
+        client_id: "workload-rs256".into(),
+        signing_key: TEST_RSA_PRIVATE_PEM.to_vec(),
+        signing_algorithm: JwtSigningAlgorithm::RS256,
+        key_id: Some("rsa-key-1".into()),
+        token_endpoint_audience: None,
+        scopes: vec!["hooks:read".into()],
+        resource: None,
+    };
+    assert!(!format!("{rs256_cfg:?}").contains("BEGIN PRIVATE KEY"));
+
+    let rs_manager =
+        AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp")
+            .unwrap()
+            .with_client_credentials_config(rs256_cfg);
+    rs_manager.discover_metadata(Some(&as_url)).await.unwrap();
+
+    let rs_creds = rs_manager
+        .request_client_credentials_token(&[])
+        .await
+        .unwrap();
+    assert_eq!(rs_creds.access_token.as_deref(), Some("cc-tok-1"));
+    assert_eq!(rs_creds.client_id, "workload-rs256");
+
+    let form = as_state.last_token_form.lock().unwrap().clone();
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("client_credentials")
+    );
+    assert_eq!(
+        form.get("client_assertion_type").map(String::as_str),
+        Some(CLIENT_ASSERTION_TYPE_JWT_BEARER)
+    );
+    assert_eq!(
+        form.get("resource").map(String::as_str),
+        Some("https://hooks.example/mcp")
+    );
+    assert_eq!(form.get("scope").map(String::as_str), Some("hooks:read"));
+
+    let rs_jwt = form.get("client_assertion").expect("client_assertion sent");
+    let mut rs_val = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    rs_val.set_audience(&[format!("{as_url}/token")]);
+    rs_val.set_issuer(&["workload-rs256"]);
+    let decoded_rs = jsonwebtoken::decode::<Value>(
+        rs_jwt,
+        &jsonwebtoken::DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM).unwrap(),
+        &rs_val,
+    )
+    .expect("RS256 client_assertion must verify");
+    assert_eq!(decoded_rs.header.kid.as_deref(), Some("rsa-key-1"));
+    assert_eq!(decoded_rs.claims["iss"], "workload-rs256");
+    assert_eq!(decoded_rs.claims["sub"], "workload-rs256");
+    assert_eq!(decoded_rs.claims["aud"], format!("{as_url}/token"));
+    assert!(
+        decoded_rs.claims["jti"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    let iat = decoded_rs.claims["iat"].as_u64().unwrap();
+    let exp = decoded_rs.claims["exp"].as_u64().unwrap();
+    assert!(exp > iat && exp - iat <= 300);
+
+    // 2. ES256 with custom token_endpoint_audience and resource override.
+    let es256_cfg = ClientCredentialsConfig::PrivateKeyJwt {
+        client_id: "workload-es256".into(),
+        signing_key: TEST_EC_PRIVATE_PEM.to_vec(),
+        signing_algorithm: JwtSigningAlgorithm::ES256,
+        key_id: Some("ec-key-2".into()),
+        token_endpoint_audience: Some("https://auth.custom.example".into()),
+        scopes: vec!["hooks:default".into()],
+        resource: Some("https://override.example/mcp".into()),
+    };
+    let es_manager =
+        AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp")
+            .unwrap()
+            .with_client_credentials_config(es256_cfg);
+    es_manager.discover_metadata(Some(&as_url)).await.unwrap();
+
+    let es_creds = es_manager
+        .request_client_credentials_token(&["hooks:write"])
+        .await
+        .unwrap();
+    assert_eq!(es_creds.access_token.as_deref(), Some("cc-tok-2"));
+    assert_eq!(
+        es_creds.resource.as_deref(),
+        Some("https://override.example/mcp")
+    );
+
+    let es_form = as_state.last_token_form.lock().unwrap().clone();
+    assert_eq!(
+        es_form.get("resource").map(String::as_str),
+        Some("https://override.example/mcp")
+    );
+    assert_eq!(
+        es_form.get("scope").map(String::as_str),
+        Some("hooks:write")
+    );
+
+    let es_jwt = es_form
+        .get("client_assertion")
+        .expect("ES256 client_assertion sent");
+    let mut es_val = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+    es_val.set_audience(&["https://auth.custom.example"]);
+    es_val.set_issuer(&["workload-es256"]);
+    let decoded_es = jsonwebtoken::decode::<Value>(
+        es_jwt,
+        &jsonwebtoken::DecodingKey::from_ec_pem(TEST_EC_PUBLIC_PEM).unwrap(),
+        &es_val,
+    )
+    .expect("ES256 client_assertion must verify");
+    assert_eq!(decoded_es.header.kid.as_deref(), Some("ec-key-2"));
+    assert_eq!(decoded_es.claims["aud"], "https://auth.custom.example");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn jwt_bearer_clientless_and_with_client_auth() {
+    let (as_url, as_state, handle) = spawn_mock_as(false, false, false).await;
+
+    // 1. Clientless workload identity: no client_id, no client_secret, no Authorization header.
+    let manager =
+        AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp").unwrap();
+    manager.discover_metadata(Some(&as_url)).await.unwrap();
+
+    let creds = manager
+        .request_jwt_bearer_token("eyJ.workload.assertion", &["hooks:read"])
+        .await
+        .unwrap();
+    assert_eq!(creds.access_token.as_deref(), Some("jwt-bearer-tok-1"));
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "jwt-bearer-tok-1"
+    );
+
+    let form = as_state.last_token_form.lock().unwrap().clone();
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some(GRANT_TYPE_JWT_BEARER)
+    );
+    assert_eq!(
+        form.get("assertion").map(String::as_str),
+        Some("eyJ.workload.assertion")
+    );
+    assert_eq!(
+        form.get("resource").map(String::as_str),
+        Some("https://hooks.example/mcp")
+    );
+    assert_eq!(form.get("scope").map(String::as_str), Some("hooks:read"));
+    assert!(!form.contains_key("client_id"));
+    assert!(as_state.last_token_auth_header.lock().unwrap().is_none());
+
+    // 2. With JwtBearerConfig (optional client auth + default scopes + resource override).
+    let cfg = JwtBearerConfig {
+        client_id: Some("ema-client".into()),
+        client_secret: Some("ema-secret".into()),
+        scopes: vec!["hooks:read".into(), "hooks:write".into()],
+        resource: Some("https://ema.example/api".into()),
+    };
+    assert!(!format!("{cfg:?}").contains("ema-secret"));
+
+    let manager_with_cfg =
+        AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp")
+            .unwrap()
+            .with_jwt_bearer_config(cfg);
+    manager_with_cfg
+        .discover_metadata(Some(&as_url))
+        .await
+        .unwrap();
+
+    let creds2 = manager_with_cfg
+        .request_jwt_bearer_token("eyJ.id-jag.assertion", &[])
+        .await
+        .unwrap();
+    assert_eq!(creds2.access_token.as_deref(), Some("jwt-bearer-tok-2"));
+    assert_eq!(creds2.client_id, "ema-client");
+
+    let form2 = as_state.last_token_form.lock().unwrap().clone();
+    assert_eq!(
+        form2.get("resource").map(String::as_str),
+        Some("https://ema.example/api")
+    );
+    assert_eq!(
+        form2.get("scope").map(String::as_str),
+        Some("hooks:read hooks:write")
+    );
+    let auth_hdr = as_state.last_token_auth_header.lock().unwrap().clone();
+    assert!(
+        auth_hdr.as_deref().is_some_and(|h| h.starts_with("Basic ")),
+        "expected HTTP Basic auth header, got {auth_hdr:?}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn rfc8693_token_exchange_and_id_jag_ema_flow() {
+    let (as_url, as_state, handle) = spawn_mock_as(false, false, false).await;
+
+    let manager = AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp")
+        .unwrap()
+        .with_client_credentials("ema-app", Some("ema-secret".into()));
+    manager.discover_metadata(Some(&as_url)).await.unwrap();
+
+    // Actor token validation: actor_token without actor_token_type fails closed.
+    let mut bad_req = TokenExchangeRequest::new("subj-tok", TOKEN_TYPE_ID_TOKEN);
+    bad_req.actor_token = Some("actor-tok".into());
+    assert!(matches!(
+        manager.exchange_token(bad_req).await.unwrap_err(),
+        AuthError::Configuration(_)
+    ));
+
+    // Step 1 (EMA / ID-JAG): Exchange IdP ID token for an ID-JAG via RFC 8693.
+    let mut req = TokenExchangeRequest::new("idp-id-token-xyz", TOKEN_TYPE_ID_TOKEN);
+    req.requested_token_type = Some(TOKEN_TYPE_ID_JAG.into());
+    req.audience = Some(as_url.clone());
+    req.resource = Some("https://hooks.example/mcp".into());
+    req.actor_token = Some("act-jwt-1".into());
+    req.actor_token_type = Some("urn:ietf:params:oauth:token-type:jwt".into());
+    req.scopes = vec!["hooks:read".into()];
+    assert!(!format!("{req:?}").contains("idp-id-token-xyz"));
+    assert!(!format!("{req:?}").contains("act-jwt-1"));
+
+    let exchanged = manager.exchange_token(req).await.unwrap();
+    assert_eq!(exchanged.access_token, "exchanged-tok-1");
+    assert_eq!(
+        exchanged.issued_token_type.as_deref(),
+        Some(TOKEN_TYPE_ID_JAG)
+    );
+    assert!(!format!("{exchanged:?}").contains("exchanged-tok-1"));
+
+    let form = as_state.last_token_form.lock().unwrap().clone();
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some(GRANT_TYPE_TOKEN_EXCHANGE)
+    );
+    assert_eq!(
+        form.get("subject_token").map(String::as_str),
+        Some("idp-id-token-xyz")
+    );
+    assert_eq!(
+        form.get("subject_token_type").map(String::as_str),
+        Some(TOKEN_TYPE_ID_TOKEN)
+    );
+    assert_eq!(
+        form.get("requested_token_type").map(String::as_str),
+        Some(TOKEN_TYPE_ID_JAG)
+    );
+    assert_eq!(
+        form.get("actor_token").map(String::as_str),
+        Some("act-jwt-1")
+    );
+    assert_eq!(
+        form.get("actor_token_type").map(String::as_str),
+        Some("urn:ietf:params:oauth:token-type:jwt")
+    );
+    assert_eq!(
+        form.get("audience").map(String::as_str),
+        Some(as_url.as_str())
+    );
+    assert_eq!(
+        form.get("resource").map(String::as_str),
+        Some("https://hooks.example/mcp")
+    );
+    assert_eq!(form.get("scope").map(String::as_str), Some("hooks:read"));
+
+    // Step 2 (EMA / ID-JAG): Present the ID-JAG to the AS via RFC 7523 jwt-bearer grant.
+    let final_creds = manager
+        .request_jwt_bearer_token(&exchanged.access_token, &["hooks:read"])
+        .await
+        .unwrap();
+    assert_eq!(
+        final_creds.access_token.as_deref(),
+        Some("jwt-bearer-tok-2")
+    );
+    assert_eq!(
+        as_state
+            .last_token_form
+            .lock()
+            .unwrap()
+            .get("assertion")
+            .map(String::as_str),
+        Some("exchanged-tok-1")
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn ssrf_guard_blocks_private_and_http_by_default_and_allows_opt_in() {
+    // 1. AuthorizationManager::new enforces SSRF guard by default.
+    for blocked in [
+        "http://hooks.example/mcp",
+        "http://127.0.0.1:8080/mcp",
+        "https://127.0.0.1/mcp",
+        "https://localhost/mcp",
+        "https://sub.localhost/mcp",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/mcp",
+        "https://172.16.0.1/mcp",
+        "https://192.168.1.1/mcp",
+        "https://[::1]/mcp",
+        "https://[fe80::1]/mcp",
+        "https://[fc00::1]/mcp",
+        "https://[::ffff:169.254.169.254]/mcp",
+    ] {
+        let err = match AuthorizationManager::new(blocked) {
+            Ok(_) => panic!("AuthorizationManager::new must reject {blocked}"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, AuthError::UntrustedEndpoint(_)),
+            "expected UntrustedEndpoint for {blocked}, got {err:?}"
+        );
+        let hook_err: agenthooksprotocol::client::HookError = err.into();
+        assert_eq!(
+            hook_err.auth_code(),
+            Some(AuthErrorCode::UntrustedDestination)
+        );
+    }
+
+    // 2. Public HTTPS server_url succeeds, and still blocks SSRF targets on discovered endpoints.
+    let manager = AuthorizationManager::new("https://hooks.example/mcp").unwrap();
+    assert!(!manager.allows_private_addresses());
+
+    for malicious_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/.well-known/oauth-protected-resource",
+        "http://127.0.0.1:8080/.well-known/oauth-protected-resource",
+        "http://auth.example/.well-known/oauth-protected-resource",
+    ] {
+        let prm_err = manager
+            .discover_protected_resource_metadata(Some(malicious_url))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(prm_err, AuthError::UntrustedEndpoint(_)),
+            "PRM discovery must block {malicious_url}, got {prm_err:?}"
+        );
+    }
+
+    for malicious_issuer in [
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "https://127.0.0.1",
+        "http://auth.example",
+    ] {
+        let as_err = manager
+            .discover_metadata(Some(malicious_issuer))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(as_err, AuthError::UntrustedEndpoint(_)),
+            "AS discovery must block {malicious_issuer}, got {as_err:?}"
+        );
+    }
+
+    // 3. Explicit opt-in allows local/private http:// endpoints.
+    let local =
+        AuthorizationManager::new_allowing_private_addresses("http://127.0.0.1:8080/mcp").unwrap();
+    assert!(local.allows_private_addresses());
 }
