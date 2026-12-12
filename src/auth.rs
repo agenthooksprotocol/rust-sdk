@@ -18,9 +18,12 @@ pub(crate) mod challenge;
 /// MCP-aligned OAuth 2.1 client types and `AuthorizationManager`.
 pub mod oauth;
 pub use oauth::{
-    AuthError, AuthorizationMetadata, AuthorizationUrl, ClientMetadata, ClientRegistrationResponse,
-    CredentialStore, InMemoryCredentialStore, ProtectedResourceMetadata, StoredCredentials,
-    validate_redirect_uri,
+    AuthError, AuthorizationMetadata, AuthorizationUrl, CLIENT_ASSERTION_TYPE_JWT_BEARER,
+    ClientCredentialsConfig, ClientMetadata, ClientRegistrationResponse, CredentialStore,
+    GRANT_TYPE_JWT_BEARER, GRANT_TYPE_TOKEN_EXCHANGE, InMemoryCredentialStore, JwtBearerConfig,
+    JwtSigningAlgorithm, ProtectedResourceMetadata, StoredCredentials, TOKEN_TYPE_ACCESS_TOKEN,
+    TOKEN_TYPE_ID_JAG, TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_JWT, TOKEN_TYPE_REFRESH_TOKEN,
+    TokenExchangeRequest, TokenExchangeResponse, validate_redirect_uri,
 };
 #[cfg(feature = "oauth")]
 pub use oauth::{AuthorizationManager, AuthorizedClient};
