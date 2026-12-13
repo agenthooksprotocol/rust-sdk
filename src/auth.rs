@@ -26,7 +26,7 @@ pub use oauth::{
     TokenExchangeRequest, TokenExchangeResponse, validate_redirect_uri,
 };
 #[cfg(feature = "oauth")]
-pub use oauth::{AuthorizationManager, AuthorizedClient};
+pub use oauth::{AuthorizationManager, AuthorizedClient, RefreshTask};
 
 /// Re-export of server-side OAuth 2.1 helpers (`TokenInfo`, `TokenVerifier`,
 /// `RequireBearerToken`, `format_www_authenticate`, and Axum middleware/handlers).

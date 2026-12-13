@@ -63,6 +63,20 @@ and Axum `server::protected_resource_metadata_handler` / `server::bearer_auth_mi
 under the `axum` feature) mirror MCP's OAuth 2.1 server model. The default crate remains
 OAuth-free; low-level providers work unchanged.
 
+If a delivery can time out during refresh, keep one `RefreshTask` per active grant
+in the host session. Call `AuthorizationManager::start_refresh` on an `Arc` with
+a deadline and a callback that saves the rotated grant only if the original
+login is still current and the deadline has not passed. Await `task.wait()` in
+each delivery, then reload the grant. Dropping a waiter leaves the task running;
+dropping the task at shutdown cancels it. If shutdown interrupts token rotation,
+the user may need to sign in again.
+
+Match `AuthError::TokenEndpoint` for HTTP status, `Retry-After`, and the OAuth
+error code. A rate limit or server failure is not evidence of revoked access.
+Keep the exact resource URI across login and refresh: `https://hooks.example`
+and `https://hooks.example/` may identify different audiences. If a stored grant
+uses a different audience, sign in again with the intended URI.
+
 For a binding-free endpoint, optionally configure `.unbound(host_discovery)`.
 That provider may initially return `None` for anonymous delivery, then receive the
 401 challenge and its metadata. Discovery is host-policy-controlled, not an

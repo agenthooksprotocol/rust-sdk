@@ -1,5 +1,8 @@
 #![cfg(all(feature = "oauth", feature = "axum"))]
 
+#[path = "oauth/token_errors.rs"]
+mod token_errors;
+
 use agenthooksprotocol::{
     adapters::registered::{AuthChallenge, AuthContext, AuthProvider, AuthPurpose},
     auth::{
@@ -45,6 +48,8 @@ struct MockAsState {
     oidc_only: bool,
     cimd_supported: bool,
     omit_s256: bool,
+    refresh_gate: tokio::sync::Mutex<()>,
+    refresh_started: tokio::sync::Notify,
 }
 
 async fn spawn_router(router: Router) -> (String, tokio::task::JoinHandle<()>) {
@@ -82,6 +87,7 @@ async fn spawn_mock_as(
             "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
             "response_types_supported": ["code"],
             "client_id_metadata_document_supported": st.cimd_supported,
+            "authorization_response_iss_parameter_supported": true,
         });
         if st.omit_s256 {
             meta["code_challenge_methods_supported"] = json!(["plain"]);
@@ -187,16 +193,20 @@ async fn spawn_mock_as(
                                 })),
                             )
                         }
-                        Some("refresh_token") => (
-                            StatusCode::OK,
-                            Json(json!({
-                                "access_token": format!("refreshed-tok-{call_num}"),
-                                "token_type": "Bearer",
-                                "expires_in": 3600,
-                                "refresh_token": format!("rotated-refresh-{call_num}"),
-                                "scope": "hooks:read hooks:write",
-                            })),
-                        ),
+                        Some("refresh_token") => {
+                            st.refresh_started.notify_one();
+                            let _guard = st.refresh_gate.lock().await;
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "access_token": format!("refreshed-tok-{call_num}"),
+                                    "token_type": "Bearer",
+                                    "expires_in": 3600,
+                                    "refresh_token": format!("rotated-refresh-{call_num}"),
+                                    "scope": "hooks:read hooks:write",
+                                })),
+                            )
+                        }
                         Some("client_credentials") => (
                             StatusCode::OK,
                             Json(json!({
@@ -303,13 +313,22 @@ async fn as_discovery_rfc8414_oidc_fallback_and_s256_enforcement() {
     assert_eq!(meta.token_endpoint, format!("{as_url}/token"));
     h1.abort();
 
-    // 2. Rejects AS that advertises code_challenge_methods_supported without S256.
-    let (as_url_no_s256, _st2, h2) = spawn_mock_as(false, false, true).await;
+    assert_eq!(
+        meta.authorization_response_iss_parameter_supported,
+        Some(true)
+    );
+    assert_eq!(manager.authorization_metadata().await.as_ref(), Some(&meta));
+
+    // PKCE capabilities constrain browser login, not machine grants.
+    let (issuer, _, h2) = spawn_mock_as(false, false, true).await;
+    let manager = manager.with_client_credentials("svc", Some("secret".into()));
+    manager.discover_metadata(Some(&issuer)).await.unwrap();
     let err = manager
-        .discover_metadata(Some(&as_url_no_s256))
+        .get_authorization_url(&[], "http://localhost:9000/cb")
         .await
         .unwrap_err();
     assert!(matches!(err, AuthError::InvalidMetadata(_)));
+    manager.request_client_credentials_token(&[]).await.unwrap();
     h2.abort();
 }
 
@@ -345,6 +364,34 @@ async fn client_registration_preregistered_cimd_and_dcr() {
     assert_eq!(cimd.token_endpoint_auth_method.as_deref(), Some("none"));
     assert_eq!(as_state.dcr_calls.load(Ordering::SeqCst), 0);
 
+    let confidential = manager
+        .register_client(ClientMetadata {
+            client_id: Some(cimd.client_id),
+            client_secret: Some("registered-secret".into()),
+            token_endpoint_auth_method: Some("client_secret_post".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        confidential.client_secret.as_deref(),
+        Some("registered-secret")
+    );
+    assert_eq!(
+        confidential.token_endpoint_auth_method.as_deref(),
+        Some("client_secret_post")
+    );
+    manager.request_client_credentials_token(&[]).await.unwrap();
+    assert_eq!(
+        as_state
+            .last_token_form
+            .lock()
+            .unwrap()
+            .get("client_secret")
+            .map(String::as_str),
+        Some("registered-secret")
+    );
+
     // 3. DCR (RFC 7591 POST to registration_endpoint).
     let dcr = manager
         .register_client(ClientMetadata {
@@ -365,7 +412,7 @@ async fn client_registration_preregistered_cimd_and_dcr() {
 async fn pkce_s256_authorization_exchange_refresh_and_credential_store() {
     let (as_url, as_state, handle) = spawn_mock_as(false, false, false).await;
     let store = Arc::new(InMemoryCredentialStore::new());
-    let manager = AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp")
+    let manager = AuthorizationManager::new_allowing_private_addresses("https://hooks.example")
         .unwrap()
         .with_credential_store(store.clone());
 
@@ -411,7 +458,7 @@ async fn pkce_s256_authorization_exchange_refresh_and_credential_store() {
     );
     assert_eq!(
         query.get("resource").map(String::as_str),
-        Some("https://hooks.example/mcp")
+        Some("https://hooks.example")
     );
     assert_eq!(
         query.get("state").map(String::as_str),
@@ -440,7 +487,7 @@ async fn pkce_s256_authorization_exchange_refresh_and_credential_store() {
             .unwrap()
             .get("resource")
             .map(String::as_str),
-        Some("https://hooks.example/mcp")
+        Some("https://hooks.example")
     );
 
     // Debug output redacts secrets.
@@ -468,6 +515,16 @@ async fn pkce_s256_authorization_exchange_refresh_and_credential_store() {
         Some("rotated-refresh-2")
     );
 
+    assert_eq!(
+        as_state
+            .last_token_form
+            .lock()
+            .unwrap()
+            .get("resource")
+            .map(String::as_str),
+        Some("https://hooks.example")
+    );
+
     // Clearing store makes manager unauthorized.
     store.clear().await.unwrap();
     assert_eq!(
@@ -479,9 +536,152 @@ async fn pkce_s256_authorization_exchange_refresh_and_credential_store() {
 }
 
 #[tokio::test]
+async fn host_refresh_survives_waiter_cancellation_but_cannot_undo_logout() {
+    let (issuer, state, server) = spawn_mock_as(false, false, false).await;
+    let manager = Arc::new(
+        AuthorizationManager::new_allowing_private_addresses("https://hooks.example").unwrap(),
+    );
+    manager.discover_metadata(Some(&issuer)).await.unwrap();
+    let grant = StoredCredentials {
+        client_id: "client".into(),
+        refresh_token: Some("original".into()),
+        issuer: Some(issuer),
+        ..Default::default()
+    };
+    for generation in [Some(1), None, Some(2)] {
+        let active = Arc::new(Mutex::new(Some((1, grant.clone()))));
+        let store = active.clone();
+        let gate = state.refresh_gate.lock().await;
+        let task = manager.start_refresh(
+            grant.clone(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            move |replacement| async move {
+                let mut current = store.lock().unwrap();
+                let Some((1, credentials)) = current.as_mut() else {
+                    return Err(AuthError::NotAuthorized);
+                };
+                *credentials = replacement;
+                Ok(())
+            },
+        );
+        tokio::select! {
+            _ = state.refresh_started.notified() => (),
+            result = task.wait() => panic!("unexpected early completion {result:?}"),
+        }
+        *active.lock().unwrap() = generation.map(|g| (g, grant.clone()));
+        drop(gate);
+        let result = task.wait().await;
+        let stored = active.lock().unwrap().clone();
+        if generation == Some(1) {
+            result.unwrap();
+            assert_eq!(
+                stored.unwrap().1.refresh_token.as_deref(),
+                Some("rotated-refresh-1")
+            );
+        } else {
+            assert_eq!(result, Err(AuthError::NotAuthorized));
+            assert_eq!(stored, generation.map(|g| (g, grant.clone())));
+        }
+    }
+    manager
+        .register_client(ClientMetadata {
+            client_id: Some(grant.client_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for mismatched in [
+        StoredCredentials {
+            client_id: "other".into(),
+            ..grant.clone()
+        },
+        StoredCredentials {
+            issuer: Some("https://other.example".into()),
+            ..grant.clone()
+        },
+        StoredCredentials {
+            resource: Some("https://hooks.example/".into()),
+            ..grant.clone()
+        },
+    ] {
+        let task = manager.start_refresh(
+            mismatched,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            |_| async { panic!("mismatched binding published") },
+        );
+        assert_eq!(task.wait().await, Err(AuthError::NotAuthorized));
+    }
+    let expired = manager.start_refresh(grant, tokio::time::Instant::now(), |_| async {
+        panic!("expired publication")
+    });
+    assert!(expired.wait().await.is_err());
+    assert_eq!(state.token_calls.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn refresh_deadline_and_owner_drop_cancel_pending_work() {
+    use tokio::time::{Duration, Instant, timeout};
+    let (issuer, state, server) = spawn_mock_as(false, false, false).await;
+    let manager = Arc::new(
+        AuthorizationManager::new_allowing_private_addresses("https://hooks.example").unwrap(),
+    );
+    manager.discover_metadata(Some(&issuer)).await.unwrap();
+    let grant = StoredCredentials {
+        client_id: "client".into(),
+        refresh_token: Some("original".into()),
+        issuer: Some(issuer),
+        ..Default::default()
+    };
+    let gate = state.refresh_gate.lock().await;
+    let task = manager.start_refresh(
+        grant.clone(),
+        Instant::now() + Duration::from_secs(1),
+        |_| async { panic!("blocked exchange published") },
+    );
+    timeout(Duration::from_secs(5), state.refresh_started.notified())
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), task.wait()).await.unwrap(),
+        Err(AuthError::Http(_))
+    ));
+    drop(gate);
+
+    for shutdown in [false, true] {
+        let (entered, publishing) = tokio::sync::oneshot::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let budget = Duration::from_secs(if shutdown { 30 } else { 1 });
+        let task = manager.start_refresh(
+            grant.clone(),
+            Instant::now() + budget,
+            move |_| async move {
+                entered.send(()).unwrap();
+                blocked.await.unwrap();
+                Ok(())
+            },
+        );
+        publishing.await.unwrap();
+        if shutdown {
+            drop(task);
+        } else {
+            assert!(matches!(
+                timeout(Duration::from_secs(5), task.wait()).await.unwrap(),
+                Err(AuthError::Http(_))
+            ));
+        }
+        let mut release = release;
+        timeout(Duration::from_secs(5), release.closed())
+            .await
+            .unwrap();
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn client_credentials_and_insufficient_scope_challenge() {
     let (as_url, as_state, handle) = spawn_mock_as(false, false, false).await;
-    let manager = AuthorizationManager::new_allowing_private_addresses("https://hooks.example/mcp")
+    let manager = AuthorizationManager::new_allowing_private_addresses("https://hooks.example")
         .unwrap()
         .with_client_credentials("svc-client", Some("svc-secret".into()));
     manager.discover_metadata(Some(&as_url)).await.unwrap();
@@ -498,7 +698,7 @@ async fn client_credentials_and_insufficient_scope_challenge() {
             .unwrap()
             .get("resource")
             .map(String::as_str),
-        Some("https://hooks.example/mcp")
+        Some("https://hooks.example")
     );
 
     // 403 insufficient_scope via AuthProvider::challenge.

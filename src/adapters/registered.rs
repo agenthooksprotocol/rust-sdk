@@ -39,7 +39,9 @@ pub struct AuthChallenge {
     pub attempt_id: Option<String>,
 }
 /// Host owns secret storage, OAuth, refresh coordination and provider lifecycle.
-/// Implementations must not detach work from the lifetime of these futures.
+/// Implementations must not detach delivery work from these futures. A provider
+/// may wait on an independently owned, bounded host refresh. Cancelling that
+/// wait must prevent delivery, even if the host later publishes credentials.
 pub trait AuthProvider: Send + Sync {
     fn credential(
         &self,

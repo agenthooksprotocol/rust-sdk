@@ -31,6 +31,15 @@ pub enum AuthError {
     MissingPkceVerifier,
     TokenExchangeFailed(String),
     TokenRefreshFailed(String),
+    /// Non-success token response, excluding the body and error description.
+    TokenEndpoint {
+        status: u16,
+        /// Raw Retry-After header (seconds or HTTP date).
+        retry_after: Option<String>,
+        /// OAuth error code, if supplied.
+        error: Option<String>,
+        refresh: bool,
+    },
     NoRefreshToken,
     NotAuthorized,
     InsufficientScope {
@@ -59,6 +68,9 @@ impl fmt::Display for AuthError {
             Self::MissingPkceVerifier => write!(f, "missing pending PKCE verifier"),
             Self::TokenExchangeFailed(msg) => write!(f, "OAuth token exchange failed: {msg}"),
             Self::TokenRefreshFailed(msg) => write!(f, "OAuth token refresh failed: {msg}"),
+            Self::TokenEndpoint { status, .. } => {
+                write!(f, "OAuth token endpoint returned HTTP {status}")
+            }
             Self::NoRefreshToken => write!(f, "no refresh token available"),
             Self::NotAuthorized => write!(f, "client is not authorized"),
             Self::InsufficientScope { required_scopes } => {
@@ -103,6 +115,36 @@ impl From<AuthError> for HookError {
             AuthError::InsufficientScope { required_scopes } => {
                 HookError::authentication(AuthErrorCode::InteractionRequired)
                     .with_required_scopes(&required_scopes)
+            }
+            AuthError::TokenEndpoint {
+                status,
+                error,
+                refresh,
+                ..
+            } => {
+                // Only an explicit protocol rejection is terminal. Proxies can
+                // throttle with a vendor code or even an invalid_grant body.
+                let rejected = matches!(
+                    error.as_deref(),
+                    Some(
+                        "invalid_request"
+                            | "invalid_client"
+                            | "invalid_grant"
+                            | "unauthorized_client"
+                            | "unsupported_grant_type"
+                            | "invalid_scope"
+                            | "invalid_target"
+                            | "access_denied"
+                    )
+                );
+                let code = if matches!(status, 408 | 429 | 500..=599) || !rejected {
+                    AuthErrorCode::ProviderFailed
+                } else if refresh {
+                    AuthErrorCode::RefreshRejected
+                } else {
+                    AuthErrorCode::AccessDenied
+                };
+                HookError::authentication(code)
             }
             AuthError::TokenRefreshFailed(_) => {
                 HookError::authentication(AuthErrorCode::RefreshRejected)
@@ -287,6 +329,9 @@ pub struct AuthorizationMetadata {
     pub code_challenge_methods_supported: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id_metadata_document_supported: Option<bool>,
+    /// RFC 9207 issuer identification, from the selected discovery document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_response_iss_parameter_supported: Option<bool>,
 }
 
 /// RFC 7591 / CIMD OAuth Client Metadata.
@@ -819,57 +864,111 @@ mod manager {
 
     /// Async HTTP adapter bridging `oauth2` v5 to `reqwest` 0.13 without duplicate reqwest versions.
     #[derive(Clone)]
-    struct ReqwestOAuthClient(reqwest::Client);
+    struct ReqwestOAuthClient {
+        client: reqwest::Client,
+        refresh: bool,
+    }
 
-    #[derive(Debug)]
-    struct OAuthHttpError(String);
+    async fn send_token_request(
+        request: reqwest::RequestBuilder,
+        refresh: bool,
+    ) -> Result<oauth2::HttpResponse, AuthError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|_| AuthError::Http("token request failed".into()))?;
+        let status = response.status();
+        if !status.is_success() {
+            #[derive(Deserialize)]
+            struct ErrorBody {
+                error: String,
+            }
+            let retry_after = response
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let error = response
+                .json::<ErrorBody>()
+                .await
+                .ok()
+                .map(|body| body.error);
+            return Err(AuthError::TokenEndpoint {
+                status: status.as_u16(),
+                retry_after,
+                error,
+                refresh,
+            });
+        }
+        let mut out = http::Response::new(Vec::new());
+        *out.status_mut() = status;
+        *out.headers_mut() = response.headers().clone();
+        *out.body_mut() = response
+            .bytes()
+            .await
+            .map_err(|_| AuthError::Http("token response read failed".into()))?
+            .to_vec();
+        Ok(out)
+    }
 
-    impl fmt::Display for OAuthHttpError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(&self.0)
+    fn token_error(
+        error: oauth2::RequestTokenError<AuthError, oauth2::basic::BasicErrorResponse>,
+        invalid_response: fn(String) -> AuthError,
+    ) -> AuthError {
+        match error {
+            oauth2::RequestTokenError::Request(error) => error,
+            _ => invalid_response("invalid token response".into()),
         }
     }
 
-    impl std::error::Error for OAuthHttpError {}
-
     impl<'c> oauth2::AsyncHttpClient<'c> for ReqwestOAuthClient {
-        type Error = OAuthHttpError;
+        type Error = AuthError;
         type Future =
             Pin<Box<dyn Future<Output = Result<oauth2::HttpResponse, Self::Error>> + Send + 'c>>;
 
         fn call(&'c self, request: oauth2::HttpRequest) -> Self::Future {
-            let client = self.0.clone();
-            Box::pin(async move {
-                let (parts, body) = request.into_parts();
-                let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
-                    .map_err(|e| OAuthHttpError(e.to_string()))?;
-                let mut builder = client.request(method, parts.uri.to_string()).body(body);
-                for (name, value) in &parts.headers {
-                    builder = builder.header(name.as_str(), value.as_bytes());
-                }
-                let response = builder
-                    .send()
-                    .await
-                    .map_err(|e| OAuthHttpError(e.to_string()))?;
-                let status = http::StatusCode::from_u16(response.status().as_u16())
-                    .map_err(|e| OAuthHttpError(e.to_string()))?;
-                let mut out = http::Response::builder().status(status);
-                for (name, value) in response.headers() {
-                    out = out.header(name.as_str(), value.as_bytes());
-                }
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|e| OAuthHttpError(e.to_string()))?
-                    .to_vec();
-                out.body(bytes).map_err(|e| OAuthHttpError(e.to_string()))
-            })
+            let (parts, body) = request.into_parts();
+            let request = self
+                .client
+                .request(parts.method, parts.uri.to_string())
+                .headers(parts.headers)
+                .body(body);
+            Box::pin(send_token_request(request, self.refresh))
+        }
+    }
+
+    /// A bounded refresh owned by the host's credential session, not a dispatch.
+    /// Keep one owner per active grant. Dropping a wait cancels only that wait;
+    /// dropping the owner requests cancellation of the exchange and publication.
+    #[must_use = "retain the refresh owner until publication or shutdown"]
+    pub struct RefreshTask {
+        task: tokio::task::JoinHandle<()>,
+        completion: tokio::sync::watch::Receiver<Option<Result<(), AuthError>>>,
+    }
+
+    impl Drop for RefreshTask {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl RefreshTask {
+        /// Wait for publication, then reload the active grant from the host store.
+        /// No token is cached here or returned to a late waiter after logout.
+        pub async fn wait(&self) -> Result<(), AuthError> {
+            let mut completion = self.completion.clone();
+            let result = completion
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| AuthError::Http("refresh task stopped".into()))?;
+            result.clone().ok_or(AuthError::NotAuthorized)?
         }
     }
 
     /// MCP-aligned OAuth 2.1 client manager, mirroring `rmcp::transport::auth::AuthorizationManager`.
     pub struct AuthorizationManager {
         server_url: url::Url,
+        resource: String,
         allow_private_addresses: bool,
         http_client: reqwest::Client,
         credential_store: Arc<dyn CredentialStore>,
@@ -903,7 +1002,17 @@ mod manager {
             server_url: impl AsRef<str>,
             allow_private_addresses: bool,
         ) -> Result<Self, AuthError> {
-            let mut parsed = validate_endpoint_url(server_url.as_ref(), allow_private_addresses)?;
+            let raw = server_url.as_ref();
+            let mut parsed = validate_endpoint_url(raw, allow_private_addresses)?;
+            // Discovery needs a parsed URL. RFC 8707 audiences may be compared
+            // literally, including the absence of a trailing slash or default port.
+            let resource = raw.split_once('#').map_or(raw, |(uri, _)| uri);
+            if resource
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(AuthError::Configuration("invalid resource URI".into()));
+            }
             parsed.set_fragment(None);
             let http_client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -911,6 +1020,7 @@ mod manager {
                 .map_err(|e| AuthError::Http(e.to_string()))?;
             Ok(Self {
                 server_url: parsed,
+                resource: resource.to_owned(),
                 allow_private_addresses,
                 http_client,
                 credential_store: Arc::new(InMemoryCredentialStore::new()),
@@ -996,11 +1106,9 @@ mod manager {
             &self.server_url
         }
 
-        /// Canonical RFC 8707 `resource` URI (without fragment).
+        /// Original RFC 8707 resource indicator, excluding any fragment.
         pub fn resource_url(&self) -> String {
-            let mut url = self.server_url.clone();
-            url.set_fragment(None);
-            url.into()
+            self.resource.clone()
         }
 
         /// Returns cached protected resource metadata, if discovered.
@@ -1113,13 +1221,6 @@ mod manager {
                                 metadata.issuer
                             )));
                         }
-                        if let Some(methods) = &metadata.code_challenge_methods_supported
-                            && !methods.iter().any(|m| m == "S256")
-                        {
-                            return Err(AuthError::InvalidMetadata(
-                                "authorization server does not support PKCE S256".into(),
-                            ));
-                        }
                         self.validate_endpoint(&metadata.token_endpoint)?;
                         if let Some(reg) = &metadata.registration_endpoint {
                             self.validate_endpoint(reg)?;
@@ -1161,36 +1262,26 @@ mod manager {
                     .as_ref()
                     .and_then(|m| m.client_id_metadata_document_supported)
                     .unwrap_or(false);
-                if is_cimd_url(&client_id) && cimd_supported {
-                    // CIMD: HTTPS URL client_id used directly without DCR.
-                    ClientRegistrationResponse {
-                        client_id,
-                        client_secret: None,
-                        client_id_issued_at: None,
-                        client_secret_expires_at: None,
-                        redirect_uris: (!client_metadata.redirect_uris.is_empty())
-                            .then_some(client_metadata.redirect_uris.clone()),
-                        token_endpoint_auth_method: Some("none".into()),
-                        grant_types: client_metadata.grant_types.clone(),
-                        response_types: client_metadata.response_types.clone(),
-                        client_name: client_metadata.client_name.clone(),
-                    }
-                } else {
-                    // Pre-registered client.
-                    ClientRegistrationResponse {
-                        client_id,
-                        client_secret: client_metadata.client_secret.clone(),
-                        client_id_issued_at: None,
-                        client_secret_expires_at: None,
-                        redirect_uris: (!client_metadata.redirect_uris.is_empty())
-                            .then_some(client_metadata.redirect_uris.clone()),
-                        token_endpoint_auth_method: client_metadata
-                            .token_endpoint_auth_method
-                            .clone(),
-                        grant_types: client_metadata.grant_types.clone(),
-                        response_types: client_metadata.response_types.clone(),
-                        client_name: client_metadata.client_name.clone(),
-                    }
+                // A configured secret identifies a pre-registered client, even
+                // when its opaque ID happens to be a valid metadata URL.
+                let cimd = client_metadata.client_secret.is_none()
+                    && cimd_supported
+                    && is_cimd_url(&client_id);
+                ClientRegistrationResponse {
+                    client_id,
+                    client_secret: client_metadata.client_secret.clone(),
+                    client_id_issued_at: None,
+                    client_secret_expires_at: None,
+                    redirect_uris: (!client_metadata.redirect_uris.is_empty())
+                        .then_some(client_metadata.redirect_uris.clone()),
+                    token_endpoint_auth_method: if cimd {
+                        Some("none".into())
+                    } else {
+                        client_metadata.token_endpoint_auth_method.clone()
+                    },
+                    grant_types: client_metadata.grant_types.clone(),
+                    response_types: client_metadata.response_types.clone(),
+                    client_name: client_metadata.client_name.clone(),
                 }
             } else {
                 // RFC 7591 Dynamic Client Registration.
@@ -1265,6 +1356,13 @@ mod manager {
                 let meta = state.authorization_metadata.as_ref().ok_or_else(|| {
                     AuthError::Configuration("authorization metadata not discovered".into())
                 })?;
+                if let Some(methods) = &meta.code_challenge_methods_supported
+                    && !methods.iter().any(|method| method == "S256")
+                {
+                    return Err(AuthError::InvalidMetadata(
+                        "authorization server does not support PKCE S256".into(),
+                    ));
+                }
                 let auth_endpoint = meta.authorization_endpoint.clone().ok_or_else(|| {
                     AuthError::InvalidMetadata("missing authorization_endpoint".into())
                 })?;
@@ -1361,14 +1459,17 @@ mod manager {
                 auth_method.as_deref(),
             )?;
 
-            let http = ReqwestOAuthClient(self.http_client.clone());
+            let http = ReqwestOAuthClient {
+                client: self.http_client.clone(),
+                refresh: false,
+            };
             let token_response = client
                 .exchange_code(AuthorizationCode::new(code.to_owned()))
                 .set_pkce_verifier(pending.pkce_verifier)
                 .add_extra_param("resource", self.resource_url())
                 .request_async(&http)
                 .await
-                .map_err(|e| AuthError::TokenExchangeFailed(e.to_string()))?;
+                .map_err(|e| token_error(e, AuthError::TokenExchangeFailed))?;
 
             let creds = self.credentials_from_response(
                 client_id,
@@ -1389,6 +1490,56 @@ mod manager {
                 .load()
                 .await?
                 .ok_or(AuthError::NotAuthorized)?;
+            let creds = self.exchange_refresh(stored).await?;
+            self.credential_store.save(creds.clone()).await?;
+            Ok(creds)
+        }
+
+        /// Start a host-owned refresh of an already leased grant on the current
+        /// Tokio runtime. Unlike `refresh_token`, this does not write to the
+        /// manager's store. `publish` must own the lease and atomically reject
+        /// replacement after logout or a newer login. Async stores must check
+        /// the deadline at commit as well. Retain the task in the host session,
+        /// outside individual delivery futures.
+        ///
+        /// The deadline covers exchange and publication. Shutdown or expiry
+        /// after the server rotates a token can still require a new sign-in.
+        pub fn start_refresh<F, Fut>(
+            self: &Arc<Self>,
+            stored: StoredCredentials,
+            deadline: tokio::time::Instant,
+            publish: F,
+        ) -> RefreshTask
+        where
+            F: FnOnce(StoredCredentials) -> Fut + Send + 'static,
+            Fut: Future<Output = Result<(), AuthError>> + Send + 'static,
+        {
+            let manager = Arc::clone(self);
+            let (sender, completion) = tokio::sync::watch::channel(None);
+            let task = tokio::spawn(async move {
+                let expired = || AuthError::Http("refresh deadline expired".into());
+                let refresh = async {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(expired());
+                    }
+                    let replacement = manager.exchange_refresh(stored).await?;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(expired());
+                    }
+                    publish(replacement).await
+                };
+                let result = tokio::time::timeout_at(deadline, refresh)
+                    .await
+                    .unwrap_or_else(|_| Err(expired()));
+                let _ = sender.send(Some(result));
+            });
+            RefreshTask { task, completion }
+        }
+
+        async fn exchange_refresh(
+            &self,
+            stored: StoredCredentials,
+        ) -> Result<StoredCredentials, AuthError> {
             let refresh_token_value = stored
                 .refresh_token
                 .clone()
@@ -1399,6 +1550,25 @@ mod manager {
                 let meta = state.authorization_metadata.as_ref().ok_or_else(|| {
                     AuthError::Configuration("authorization metadata not discovered".into())
                 })?;
+                if stored
+                    .issuer
+                    .as_ref()
+                    .is_some_and(|issuer| issuer != &meta.issuer)
+                    || stored
+                        .resource
+                        .as_ref()
+                        .is_some_and(|resource| resource != &self.resource)
+                {
+                    return Err(AuthError::NotAuthorized);
+                }
+                if !stored.client_id.is_empty()
+                    && state
+                        .client_id
+                        .as_ref()
+                        .is_some_and(|id| id != &stored.client_id)
+                {
+                    return Err(AuthError::NotAuthorized);
+                }
                 let client_id = if !stored.client_id.is_empty() {
                     stored.client_id.clone()
                 } else {
@@ -1428,13 +1598,16 @@ mod manager {
                 auth_method.as_deref(),
             )?;
 
-            let http = ReqwestOAuthClient(self.http_client.clone());
+            let http = ReqwestOAuthClient {
+                client: self.http_client.clone(),
+                refresh: true,
+            };
             let token_response = client
                 .exchange_refresh_token(&RefreshToken::new(refresh_token_value.clone()))
                 .add_extra_param("resource", self.resource_url())
                 .request_async(&http)
                 .await
-                .map_err(|e| AuthError::TokenRefreshFailed(e.to_string()))?;
+                .map_err(|e| token_error(e, AuthError::TokenRefreshFailed))?;
 
             let creds = self.credentials_from_response(
                 client_id,
@@ -1443,7 +1616,6 @@ mod manager {
                 Some(refresh_token_value),
                 &token_response,
             );
-            self.credential_store.save(creds.clone()).await?;
             Ok(creds)
         }
 
@@ -1560,11 +1732,14 @@ mod manager {
                 }
             }
 
-            let http = ReqwestOAuthClient(self.http_client.clone());
+            let http = ReqwestOAuthClient {
+                client: self.http_client.clone(),
+                refresh: false,
+            };
             let token_response = request
                 .request_async(&http)
                 .await
-                .map_err(|e| AuthError::TokenExchangeFailed(e.to_string()))?;
+                .map_err(|e| token_error(e, AuthError::TokenExchangeFailed))?;
 
             let mut creds = self.credentials_from_response(
                 client_id,
@@ -1995,21 +2170,9 @@ mod manager {
                 builder = builder.basic_auth(user, Some(pass));
             }
 
-            let resp = builder
-                .send()
-                .await
-                .map_err(|e| AuthError::TokenExchangeFailed(e.to_string()))?;
-            let status = resp.status();
-            if !status.is_success() {
-                let err_body = resp.text().await.unwrap_or_default();
-                return Err(AuthError::TokenExchangeFailed(format!(
-                    "token endpoint returned HTTP {}: {err_body}",
-                    status.as_u16()
-                )));
-            }
-            resp.json::<T>()
-                .await
-                .map_err(|e| AuthError::TokenExchangeFailed(e.to_string()))
+            let response = send_token_request(builder, false).await?;
+            serde_json::from_slice(response.body())
+                .map_err(|_| AuthError::TokenExchangeFailed("invalid token response".into()))
         }
 
         fn credentials_from_raw(
@@ -2295,4 +2458,4 @@ mod manager {
 }
 
 #[cfg(feature = "oauth")]
-pub use manager::{AuthorizationManager, AuthorizedClient};
+pub use manager::{AuthorizationManager, AuthorizedClient, RefreshTask};
