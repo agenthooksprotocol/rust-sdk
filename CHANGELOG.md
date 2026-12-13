@@ -5,6 +5,13 @@
 - Check original structural descriptors at generated Serde decode boundaries, preserving the richer `parse_*` diagnostics API. Direct decoding is stricter; primitive constrained aliases can become transparent newtypes.
 - Add schema-derived `EffectId` and typed, allocation-free `Capabilities::supports` effect-family membership queries, including custom identifiers, without changing authorization or admission policy. `capability::EffectType` aliases `EffectId`; `as_str()` is retained, but the identifier is no longer a closed `Copy` enum.
 
+## [0.18.1](https://github.com/agenthooksprotocol/rust-sdk/compare/v0.18.0...v0.18.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **oauth:** keep machine token futures Send ([#72](https://github.com/agenthooksprotocol/rust-sdk/issues/72)) ([781d867](https://github.com/agenthooksprotocol/rust-sdk/commit/781d86744b4177cc9620181afeabea06e07e9662))
+
 ## [0.18.0](https://github.com/agenthooksprotocol/rust-sdk/compare/v0.17.0...v0.18.0) (2026-12-13)
 
 
