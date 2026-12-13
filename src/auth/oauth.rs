@@ -2154,11 +2154,10 @@ mod manager {
             basic_auth: Option<&(String, String)>,
         ) -> Result<T, AuthError> {
             self.validate_endpoint(token_endpoint)?;
-            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-            for (k, v) in params {
-                serializer.append_pair(k, v);
-            }
-            let body = serializer.finish();
+            // Drop the non-Send serializer before awaiting the HTTP response.
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(params.iter().map(|(key, value)| (key, value)))
+                .finish();
 
             let mut builder = self
                 .http_client

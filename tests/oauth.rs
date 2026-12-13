@@ -328,7 +328,11 @@ async fn as_discovery_rfc8414_oidc_fallback_and_s256_enforcement() {
         .await
         .unwrap_err();
     assert!(matches!(err, AuthError::InvalidMetadata(_)));
-    manager.request_client_credentials_token(&[]).await.unwrap();
+    // AuthProvider::credential requires a Send future.
+    let request = manager.request_client_credentials_token(&[]);
+    fn assert_send(_: &impl Send) {}
+    assert_send(&request);
+    request.await.unwrap();
     h2.abort();
 }
 
