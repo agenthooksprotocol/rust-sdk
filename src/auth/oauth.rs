@@ -1034,6 +1034,18 @@ mod manager {
             self.allow_private_addresses
         }
 
+        /// Override the default RFC 8707 `resource` without changing the discovery server.
+        ///
+        /// The indicator must be an absolute URI without a fragment. It is sent verbatim
+        /// (including case and percent escapes) and is never used as a network endpoint.
+        pub fn with_resource_indicator(mut self, resource: &str) -> Result<Self, AuthError> {
+            if !matches!(fluent_uri::Uri::parse(resource), Ok(uri) if uri.fragment().is_none()) {
+                return Err(AuthError::Configuration("invalid resource URI".into()));
+            }
+            self.resource = resource.to_owned();
+            Ok(self)
+        }
+
         /// Configure a custom [`CredentialStore`].
         pub fn with_credential_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
             self.credential_store = store;

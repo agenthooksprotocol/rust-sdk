@@ -412,6 +412,71 @@ async fn client_registration_preregistered_cimd_and_dcr() {
     handle.abort();
 }
 
+#[test]
+fn explicit_resource_requires_an_absolute_uri_without_a_fragment() {
+    for invalid in [
+        "",
+        "/hooks",
+        "//hooks.example",
+        "urn:example:a b",
+        "urn:example:%zz",
+        "https://hooks.example/#",
+        "urn:example:a#b",
+    ] {
+        let manager = AuthorizationManager::new("https://hooks.example").unwrap();
+        assert!(
+            matches!(
+                manager.with_resource_indicator(invalid),
+                Err(AuthError::Configuration(_))
+            ),
+            "accepted {invalid:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_resource_is_preserved_across_grants_and_independent_of_discovery() {
+    let (as_url, state, handle) = spawn_mock_as(false, false, false).await;
+    let server = format!("{as_url}/hooks");
+    let resource = "URN:example:Hooks%2fTeam";
+    let manager = AuthorizationManager::new_allowing_private_addresses(&server)
+        .unwrap()
+        .with_resource_indicator(resource)
+        .unwrap()
+        .with_client_credentials("svc-client", Some("svc-secret".into()));
+    assert_eq!(manager.server_url().as_str(), server);
+    manager.discover_metadata(None).await.unwrap();
+
+    let auth = manager
+        .get_authorization_url(&["hooks:read"], "http://localhost:9000/cb")
+        .await
+        .unwrap();
+    let url = url::Url::parse(&auth.url).unwrap();
+    assert!(
+        url.query_pairs()
+            .any(|(k, v)| k == "resource" && v == resource)
+    );
+
+    let check_form = |grant: &str| {
+        let form = state.last_token_form.lock().unwrap();
+        assert_eq!(form["grant_type"], grant);
+        assert_eq!(form["resource"], resource);
+    };
+    manager
+        .exchange_code_for_token("auth-code-1", &auth.state)
+        .await
+        .unwrap();
+    check_form("authorization_code");
+    manager.refresh_token().await.unwrap();
+    check_form("refresh_token");
+    manager
+        .request_client_credentials_token(&["hooks:admin"])
+        .await
+        .unwrap();
+    check_form("client_credentials");
+    handle.abort();
+}
+
 #[tokio::test]
 async fn pkce_s256_authorization_exchange_refresh_and_credential_store() {
     let (as_url, as_state, handle) = spawn_mock_as(false, false, false).await;
